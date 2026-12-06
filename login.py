@@ -1,267 +1,104 @@
-# Import the tools needed
+# Streamlit: the NovaCore login page and dashboard.
+# Start it with:  streamlit run login.py
+#
+# Streamlit runs this whole file from top to bottom every time something
+# happens on the page (a click, typing, a refresh).
+
+import requests
 import streamlit as st
-import sqlite3
-import hashlib
-import hmac
-import secrets
+
+import database
+from settings import API_URL, COOKIE_NAME, MODEL, OLLAMA_URL
 
 
 # ---------------------------------------------------
-# 1. CHECK A PASSWORD
+# 1. HELPERS
 # ---------------------------------------------------
 
-# Check whether the password entered by the user
-# matches the password stored in the database
-def verify_password(password, stored_password):
+def send_browser_to(url):
+    """Move this browser tab to another address."""
+    # Streamlit can't redirect by itself, so we add a tiny piece of JavaScript
+    # to the page that tells the browser to go to `url`
+    st.html(f'<script>window.location.replace("{url}");</script>', unsafe_allow_javascript=True)
+    # Stop running the rest of the page: we are leaving it anyway
+    st.stop()
 
-    # Split the stored value into the salt and password hash
-    salt_hex, hash_hex = stored_password.split(":")
 
-    # Change the salt back into bytes
-    salt = bytes.fromhex(salt_hex)
-
-    # Hash the password the user entered
-    password_hash = hashlib.pbkdf2_hmac(
-        "sha256",
-        password.encode(),
-        salt,
-        200000
-    )
-
-    # Compare the entered password hash
-    # with the stored password hash
-    return hmac.compare_digest(
-        password_hash.hex(),
-        hash_hex
-    )
+def model_info():
+    """The AI model's name and size, for the dashboard."""
+    try:
+        # Ollama's /api/show returns details about the model
+        details = requests.post(f"{OLLAMA_URL}/api/show", json={"model": MODEL}, timeout=5).json()["details"]
+        return f"{MODEL} ({details['parameter_size']} parameters, {details['quantization_level']})"
+    except (requests.RequestException, KeyError):
+        # Ollama isn't running, or the model isn't downloaded
+        return f"{MODEL} (Ollama is not running)"
 
 
 # ---------------------------------------------------
-# 2. CHECK THE USER LOGIN
+# 2. WHO IS LOGGED IN?
 # ---------------------------------------------------
+# Read the session cookie the browser sent, and look it up in the database.
+# This happens every time the page runs, so a session that has ended
+# (logout, expiry, or a login somewhere else) is noticed at once.
 
-def check_login(username, password):
-
-    # Connect to the AgentGuard database
-    connection = sqlite3.connect("agentguard.db")
-    cursor = connection.cursor()
-
-    # Find the user and their role
-    cursor.execute("""
-        SELECT users.password_hash, roles.name
-        FROM users
-        JOIN roles ON users.role_id = roles.id
-        WHERE users.username = ?
-    """, (username,))
-
-    user = cursor.fetchone()
-
-    connection.close()
-
-    # Username was not found
-    if user is None:
-        return None
-
-    stored_password = user[0]
-    role = user[1]
-
-    # Check the password
-    if verify_password(password, stored_password):
-        return role
-
-    return None
-
-
-# ---------------------------------------------------
-# 3. CREATE A DATABASE SESSION
-# ---------------------------------------------------
-
-def create_session(username):
-
-    # Create a random session ID
-    session_id = secrets.token_urlsafe(32)
-
-    # Connect to the database
-    connection = sqlite3.connect("agentguard.db")
-    cursor = connection.cursor()
-
-    # Find the user's ID
-    cursor.execute(
-        "SELECT id FROM users WHERE username = ?",
-        (username,)
-    )
-
-    user = cursor.fetchone()
-
-    if user is None:
-        connection.close()
-        return None
-
-    user_id = user[0]
-
-    # Save the session
-    cursor.execute("""
-        INSERT INTO sessions (session_id, user_id)
-        VALUES (?, ?)
-    """, (session_id, user_id))
-
-    connection.commit()
-    connection.close()
-
-    return session_id
-
-
-# ---------------------------------------------------
-# 4. GET A USER FROM A SAVED SESSION
-# ---------------------------------------------------
-
-def get_user_from_session(session_id):
-
-    # Connect to the database
-    connection = sqlite3.connect("agentguard.db")
-    cursor = connection.cursor()
-
-    # Find the username and role connected
-    # to this session ID
-    cursor.execute("""
-        SELECT users.username, roles.name
-        FROM sessions
-        JOIN users ON sessions.user_id = users.id
-        JOIN roles ON users.role_id = roles.id
-        WHERE sessions.session_id = ?
-    """, (session_id,))
-
-    user = cursor.fetchone()
-
-    connection.close()
-
-    return user
-
-
-# ---------------------------------------------------
-# 5. CREATE STREAMLIT SESSION VALUES
-# ---------------------------------------------------
-
-if "logged_in" not in st.session_state:
-    st.session_state["logged_in"] = False
-
-if "username" not in st.session_state:
-    st.session_state["username"] = None
-
-if "role" not in st.session_state:
-    st.session_state["role"] = None
-
-if "session_id" not in st.session_state:
-    st.session_state["session_id"] = None
-
-
-# ---------------------------------------------------
-# 6. CHECK FOR AN EXISTING COOKIE
-# ---------------------------------------------------
-
-# Read the AgentGuard cookie from the browser
-cookie_session_id = st.context.cookies.get("agentguard_session")
-
-
-# If a cookie exists but Streamlit does not yet know
-# that the user is logged in, restore the session
-if cookie_session_id and not st.session_state["logged_in"]:
-
-    user = get_user_from_session(cookie_session_id)
-
-    if user:
-        st.session_state["logged_in"] = True
-        st.session_state["username"] = user[0]
-        st.session_state["role"] = user[1]
-        st.session_state["session_id"] = cookie_session_id
-
-
-# ---------------------------------------------------
-# 7. LOGIN PAGE
-# ---------------------------------------------------
+session_id = st.context.cookies.get(COOKIE_NAME)
+user = database.get_user(session_id)
 
 st.title("NovaCore Staff Portal")
 st.write("Secure internal access for NovaCore staff")
 
 
-# If nobody is logged in
-if not st.session_state["logged_in"]:
+# ---------------------------------------------------
+# 3. LOGIN PAGE
+# ---------------------------------------------------
 
+if user is None:
     username = st.text_input("Username")
-
-    password = st.text_input(
-        "Password",
-        type="password"
-    )
+    password = st.text_input("Password", type="password")
 
     if st.button("Login"):
-
-        # Check the username and password
-        role = check_login(username, password)
-
-        if role:
-
-            # Create the database session
-            session_id = create_session(username)
-
-            # Send the current browser tab to FastAPI
-            # FastAPI will set the cookie and return
-            # the user to Streamlit
-            cookie_url = (
-                "http://localhost:8000/set-session"
-                f"?session_id={session_id}"
-            )
-
-            st.html(
-                f"""
-                <script>
-                    window.location.replace("{cookie_url}");
-                </script>
-                """,
-                unsafe_allow_javascript=True
-            )
-
-            st.stop()
-
-        else:
+        user_id = database.check_login(username, password)
+        if user_id is None:
             st.error("Invalid username or password")
+        else:
+            new_session = database.create_session(user_id)
+            token = database.create_login_token(new_session)
+            # Streamlit can't set cookies, so FastAPI does it: it swaps the
+            # one-time token for the cookie, then sends the browser back here
+            send_browser_to(f"{API_URL}/set-session?token={token}")
 
 
 # ---------------------------------------------------
-# 8. LOGGED-IN PAGE
+# 4. DASHBOARD
 # ---------------------------------------------------
 
 else:
+    username, role = user
+    st.success(f"Logged in as {username}")
+    st.write(f"**Role:** {role}")
+    st.write("**Permissions:**")
+    # Turn the list of permissions into a bulleted list, one "- item" per line
+    st.markdown("\n".join(f"- {p}" for p in database.get_permissions(role)))
+    st.write(f"**AI model:** {model_info()}")
 
-    st.success("Login successful")
-
-    st.write(
-        f"Logged in as: {st.session_state['username']}"
-    )
-
-    st.write(
-        f"Role: {st.session_state['role']}"
-    )
-
-
-    # ---------------------------------------------------
-    # LOGOUT
-    # ---------------------------------------------------
+    st.subheader("Ask the AI")
+    question = st.text_input("Your question")
+    if st.button("Ask") and question:
+        try:
+            # Send the question to FastAPI with our session cookie,
+            # so FastAPI can check who is asking and what their role is
+            reply = requests.post(f"{API_URL}/ask", json={"prompt": question},
+                                  cookies={COOKIE_NAME: session_id}, timeout=120)
+            if reply.ok:
+                st.write(reply.json()["response"])
+            else:
+                st.error(f"Error {reply.status_code}: {reply.text}")
+        except requests.RequestException:
+            st.error("Cannot reach FastAPI. Is uvicorn running?")
 
     if st.button("Logout"):
-
-        # Send the current tab to FastAPI
-        # FastAPI deletes the database session
-        # and removes the browser cookie
-        logout_url = "http://localhost:8000/logout-session"
-
-        st.html(
-            f"""
-            <script>
-                window.location.replace("{logout_url}");
-            </script>
-            """,
-            unsafe_allow_javascript=True
-        )
-
-        st.stop()
+        # Deleting the session is enough: the old cookie no longer matches anything
+        database.end_session(session_id)
+        # Run the page again from the top, which now shows the login page
+        st.rerun()

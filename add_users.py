@@ -1,112 +1,38 @@
-# Import the tools needed
-import sqlite3
-import hashlib
-import os
+# Add the three test users. Run after database_setup.py:  python add_users.py
+# You type each password; it is never shown on screen and only its hash is stored.
+
+# getpass asks for a password without showing what you type
 import getpass
 
-# ---------------------------------------------------
-# 1. HASH A PASSWORD
-# ---------------------------------------------------
+from database import connect, hash_password
 
-# This changes a normal password into a secure hash
-# Store the hash in the database, not the real password
-def hash_password(password):
-
-    # Create a random value to make the password hash stronger
-    salt = os.urandom(16)
-
-    # Create the password hash
-    password_hash = hashlib.pbkdf2_hmac(
-        "sha256",
-        password.encode(),
-        salt,
-        200000
-    )
-
-    # Store the salt and hash together as text
-    return salt.hex() + ":" + password_hash.hex()
-
-
-# ---------------------------------------------------
-# 2. CONNECT TO THE DATABASE
-# ---------------------------------------------------
-
-connection = sqlite3.connect("agentguard.db")
-cursor = connection.cursor()
-
-
-# ---------------------------------------------------
-# 3. TEST THE USERS
-# ---------------------------------------------------
-
-users = [
+# (username, role) for each test user
+USERS = [
     ("employee1", "Employee"),
     ("hr1", "HR"),
-    ("admin1", "Administrator")
+    ("admin1", "Administrator"),
 ]
 
+connection = connect()
 
-# ---------------------------------------------------
-# 4. ADD EACH USER
-# ---------------------------------------------------
-
-for username, role_name in users:
-
-    # Check whether this user already exists
-    cursor.execute(
-        "SELECT id FROM users WHERE username = ?",
-        (username,)
-    )
-
-    existing_user = cursor.fetchone()
-
-    if existing_user:
+for username, role in USERS:
+    # "SELECT 1" just checks whether a matching row exists
+    if connection.execute("SELECT 1 FROM users WHERE username = ?", (username,)).fetchone():
         print(f"{username} already exists.")
         continue
 
-
-    # Find the ID number for this user's role
-    cursor.execute(
-        "SELECT id FROM roles WHERE name = ?",
-        (role_name,)
-    )
-
-    role = cursor.fetchone()
-
-    if role is None:
-        print(f"Role {role_name} was not found.")
+    # The users table stores the role's ID number, so look it up by name
+    role_row = connection.execute("SELECT id FROM roles WHERE name = ?", (role,)).fetchone()
+    if role_row is None:
+        print(f"Role {role} not found. Run database_setup.py first.")
         continue
 
-    role_id = role[0]
-
-
-    # Ask you to create a password
-    # The password will not appear on the screen while you type
-    password = getpass.getpass(
-        f"Create password for {username}: "
-    )
-
-    # Hash the password
-    password_hash = hash_password(password)
-
-
-    # Add the user to the database
-    cursor.execute(
-        """
-        INSERT INTO users (username, password_hash, role_id)
-        VALUES (?, ?, ?)
-        """,
-        (username, password_hash, role_id)
-    )
-
-    print(f"{username} added as {role_name}.")
-
-
-# ---------------------------------------------------
-# 5. SAVE AND CLOSE
-# ---------------------------------------------------
+    password = getpass.getpass(f"Create password for {username}: ")
+    connection.execute(
+        "INSERT INTO users (username, password_hash, role_id) VALUES (?, ?, ?)",
+        (username, hash_password(password), role_row[0]))
+    print(f"{username} added as {role}.")
 
 connection.commit()
 connection.close()
-
 print("Test users created.")
